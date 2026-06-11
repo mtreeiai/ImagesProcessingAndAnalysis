@@ -1,0 +1,22 @@
+.venv/
+venv/
+__pycache__/
+*.pth
+*.h5
+*.zip
+# Add your dataset folder name here, for example:
+data/
+datasets/
+# Ignore the compressed archive
+cuoiki_upload.tar.gz
+
+# Ignore the massive data/public folder
+public/
+
+# Ignore the Python virtual environment
+.venv/
+venv/
+
+# Ignore python cache
+__pycache__/
+*.pyc
