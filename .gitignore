@@ -11,7 +11,7 @@ datasets/
 cuoiki_upload.tar.gz
 
 # Ignore the massive data/public folder
-public/
+
 
 # Ignore the Python virtual environment
 .venv/
