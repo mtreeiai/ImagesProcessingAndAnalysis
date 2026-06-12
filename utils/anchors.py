@@ -115,6 +115,7 @@ def match_anchors_to_targets(
     gt_labels: torch.Tensor,
     positive_iou_threshold: float = 0.5,
     negative_iou_threshold: float = 0.4,
+    topk_anchors_per_gt: int = 1,
 ) -> Dict[str, torch.Tensor]:
     """
     Match anchors với ground-truth boxes.
@@ -185,11 +186,15 @@ def match_anchors_to_targets(
     )
     positive_mask = best_iou_per_anchor >= positive_iou_threshold
 
-    # Bảo đảm mỗi GT có ít nhất 1 anchor positive
-    best_anchor_per_gt = ious.argmax(dim=0)  # [N]
-    positive_mask[best_anchor_per_gt] = True
-    negative_mask[best_anchor_per_gt] = False
-    ignore_mask[best_anchor_per_gt] = False
+    # Bảo đảm mỗi GT có ít nhất top-k anchors positive để giảm missed positives.
+    k = max(1, int(topk_anchors_per_gt))
+    k = min(k, int(ious.shape[0]))
+    best_anchors_per_gt = torch.topk(ious, k=k, dim=0).indices  # [k, N]
+    forced_positive = best_anchors_per_gt.reshape(-1)
+
+    positive_mask[forced_positive] = True
+    negative_mask[forced_positive] = False
+    ignore_mask[forced_positive] = False
 
     matched_gt_boxes = gt_boxes[best_gt_idx_per_anchor]
     matched_gt_labels = gt_labels[best_gt_idx_per_anchor]

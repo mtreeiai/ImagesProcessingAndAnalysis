@@ -5,7 +5,7 @@ from typing import Dict, List, Tuple, Optional
 
 import numpy as np
 import torch
-from PIL import Image, ImageEnhance
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 from torch.utils.data import Dataset
 
 
@@ -55,6 +55,9 @@ class DetectionDataset(Dataset):
         train: bool = True,
         hflip_prob: float = 0.5,
         color_jitter: bool = True,
+        grayscale_prob: float = 0.0,
+        blur_prob: float = 0.0,
+        sharpness_prob: float = 0.0,
         normalize: bool = True,
     ):
         super().__init__()
@@ -64,6 +67,9 @@ class DetectionDataset(Dataset):
         self.train = train
         self.hflip_prob = hflip_prob if train else 0.0
         self.color_jitter = color_jitter and train
+        self.grayscale_prob = grayscale_prob if train else 0.0
+        self.blur_prob = blur_prob if train else 0.0
+        self.sharpness_prob = sharpness_prob if train else 0.0
         self.normalize = normalize
 
         if isinstance(image_size, int):
@@ -210,6 +216,17 @@ class DetectionDataset(Dataset):
         if random.random() < 0.5:
             factor = random.uniform(0.8, 1.2)
             image = ImageEnhance.Color(image).enhance(factor)
+
+        if self.grayscale_prob > 0 and random.random() < self.grayscale_prob:
+            image = ImageOps.grayscale(image).convert("RGB")
+
+        if self.blur_prob > 0 and random.random() < self.blur_prob:
+            blur_radius = random.uniform(0.2, 1.2)
+            image = image.filter(ImageFilter.GaussianBlur(radius=blur_radius))
+
+        if self.sharpness_prob > 0 and random.random() < self.sharpness_prob:
+            sharpness = random.uniform(0.5, 1.6)
+            image = ImageEnhance.Sharpness(image).enhance(sharpness)
 
         return image
 

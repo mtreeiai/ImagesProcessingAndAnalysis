@@ -5,6 +5,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from utils.anchors import match_anchors_to_targets
+from utils.box_ops import decode_boxes, diou_loss_aligned, giou_loss_aligned
 
 
 class DetectionLoss(nn.Module):
@@ -33,23 +34,67 @@ class DetectionLoss(nn.Module):
         num_classes: int = 5,
         positive_iou_threshold: float = 0.5,
         negative_iou_threshold: float = 0.4,
+        topk_anchors_per_gt: int = 1,
         neg_pos_ratio: int = 3,
         min_negatives_per_image: int = 100,
         box_loss_weight: float = 5.0,
         cls_loss_weight: float = 1.0,
         obj_loss_weight: float = 1.0,
+        box_loss: str = "smooth_l1",
+        focal_obj_gamma: float = 0.0,
+        focal_obj_alpha: float = 0.25,
+        class_weights: torch.Tensor | None = None,
     ):
         super().__init__()
 
         self.num_classes = num_classes
         self.positive_iou_threshold = positive_iou_threshold
         self.negative_iou_threshold = negative_iou_threshold
+        self.topk_anchors_per_gt = max(1, int(topk_anchors_per_gt))
         self.neg_pos_ratio = neg_pos_ratio
         self.min_negatives_per_image = min_negatives_per_image
 
         self.box_loss_weight = box_loss_weight
         self.cls_loss_weight = cls_loss_weight
         self.obj_loss_weight = obj_loss_weight
+        self.box_loss = box_loss
+        self.focal_obj_gamma = focal_obj_gamma
+        self.focal_obj_alpha = focal_obj_alpha
+        if class_weights is None:
+            self.register_buffer("class_weights", torch.empty(0), persistent=False)
+        else:
+            self.register_buffer(
+                "class_weights",
+                class_weights.detach().clone().float(),
+                persistent=False,
+            )
+
+    def _objectness_loss(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+    ) -> torch.Tensor:
+        bce = F.binary_cross_entropy_with_logits(
+            logits,
+            targets,
+            reduction="none",
+        )
+
+        if self.focal_obj_gamma <= 0:
+            return bce
+
+        probs = torch.sigmoid(logits)
+        pt = probs * targets + (1.0 - probs) * (1.0 - targets)
+        focal_weight = (1.0 - pt).clamp(min=0.0).pow(self.focal_obj_gamma)
+
+        if self.focal_obj_alpha >= 0:
+            alpha_t = (
+                self.focal_obj_alpha * targets
+                + (1.0 - self.focal_obj_alpha) * (1.0 - targets)
+            )
+            focal_weight = focal_weight * alpha_t
+
+        return focal_weight * bce
 
     def forward(
         self,
@@ -102,11 +147,11 @@ class DetectionLoss(nn.Module):
                 gt_labels=gt_labels,
                 positive_iou_threshold=self.positive_iou_threshold,
                 negative_iou_threshold=self.negative_iou_threshold,
+                topk_anchors_per_gt=self.topk_anchors_per_gt,
             )
 
             positive_mask = matched["positive_mask"]  # [A]
             negative_mask = matched["negative_mask"]  # [A]
-            ignore_mask = matched["ignore_mask"]      # [A]
 
             box_targets = matched["box_targets"]      # [A, 4]
             matched_labels = matched["matched_labels"]  # -1 ignore, 0 bg, 1..C fg
@@ -124,13 +169,10 @@ class DetectionLoss(nn.Module):
             obj_target = torch.zeros_like(obj_logits[b, :, 0])
             obj_target[positive_mask] = 1.0
 
-            obj_loss_all = F.binary_cross_entropy_with_logits(
+            obj_loss_all = self._objectness_loss(
                 obj_logits[b, :, 0],
                 obj_target,
-                reduction="none",
             )  # [A]
-
-            valid_obj_mask = ~ignore_mask
 
             # Hard negative mining:
             # giữ tất cả positive và chỉ chọn một số negative khó nhất
@@ -178,6 +220,7 @@ class DetectionLoss(nn.Module):
                 cls_loss = F.cross_entropy(
                     cls_logits[b, positive_mask, :],
                     cls_target,
+                    weight=self.class_weights if self.class_weights.numel() else None,
                     reduction="mean",
                 )
 
@@ -187,12 +230,34 @@ class DetectionLoss(nn.Module):
             # 3. Box regression loss
             # -------------------------
             if num_pos > 0:
-                box_loss = F.smooth_l1_loss(
-                    box_reg[b, positive_mask, :],
-                    box_targets[positive_mask],
-                    reduction="mean",
-                    beta=1.0,
-                )
+                if self.box_loss == "smooth_l1":
+                    box_loss = F.smooth_l1_loss(
+                        box_reg[b, positive_mask, :],
+                        box_targets[positive_mask],
+                        reduction="mean",
+                        beta=1.0,
+                    )
+                else:
+                    pred_boxes = decode_boxes(
+                        box_reg[b, positive_mask, :],
+                        anchors[positive_mask],
+                    )
+                    target_boxes = matched["matched_boxes"][positive_mask]
+
+                    if self.box_loss == "giou":
+                        box_loss = giou_loss_aligned(
+                            pred_boxes,
+                            target_boxes,
+                            reduction="mean",
+                        )
+                    elif self.box_loss == "diou":
+                        box_loss = diou_loss_aligned(
+                            pred_boxes,
+                            target_boxes,
+                            reduction="mean",
+                        )
+                    else:
+                        raise ValueError(f"Unknown box_loss: {self.box_loss}")
 
                 total_box_loss = total_box_loss + box_loss
 
@@ -221,9 +286,31 @@ class DetectionLoss(nn.Module):
 
 def build_loss(
     num_classes: int = 5,
+    positive_iou_threshold: float = 0.5,
+    negative_iou_threshold: float = 0.4,
+    topk_anchors_per_gt: int = 1,
+    neg_pos_ratio: int = 3,
+    min_negatives_per_image: int = 100,
     box_loss_weight: float = 5.0,
+    cls_loss_weight: float = 1.0,
+    obj_loss_weight: float = 1.0,
+    box_loss: str = "smooth_l1",
+    focal_obj_gamma: float = 0.0,
+    focal_obj_alpha: float = 0.25,
+    class_weights: torch.Tensor | None = None,
 ) -> DetectionLoss:
     return DetectionLoss(
         num_classes=num_classes,
+        positive_iou_threshold=positive_iou_threshold,
+        negative_iou_threshold=negative_iou_threshold,
+        topk_anchors_per_gt=topk_anchors_per_gt,
+        neg_pos_ratio=neg_pos_ratio,
+        min_negatives_per_image=min_negatives_per_image,
         box_loss_weight=box_loss_weight,
+        cls_loss_weight=cls_loss_weight,
+        obj_loss_weight=obj_loss_weight,
+        box_loss=box_loss,
+        focal_obj_gamma=focal_obj_gamma,
+        focal_obj_alpha=focal_obj_alpha,
+        class_weights=class_weights,
     )

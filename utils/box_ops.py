@@ -248,3 +248,110 @@ def scale_boxes(
     boxes = clip_boxes_to_image(boxes, height=to_h, width=to_w)
 
     return boxes
+
+
+def _aligned_intersection_union(
+    boxes1: torch.Tensor,
+    boxes2: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if boxes1.numel() == 0 or boxes2.numel() == 0:
+        device = boxes1.device if boxes1.numel() > 0 else boxes2.device
+        dtype = boxes1.dtype if boxes1.numel() > 0 else boxes2.dtype
+        zeros = torch.zeros((0,), device=device, dtype=dtype)
+        return zeros, zeros
+
+    left_top = torch.max(boxes1[:, :2], boxes2[:, :2])
+    right_bottom = torch.min(boxes1[:, 2:], boxes2[:, 2:])
+    wh = (right_bottom - left_top).clamp(min=0)
+    inter = wh[:, 0] * wh[:, 1]
+
+    area1 = box_area(boxes1)
+    area2 = box_area(boxes2)
+    union = area1 + area2 - inter
+    return inter, union.clamp(min=1e-6)
+
+
+def box_iou_aligned(
+    boxes1: torch.Tensor,
+    boxes2: torch.Tensor,
+) -> torch.Tensor:
+    """
+    IoU cho các cặp box cùng index, boxes1[i] với boxes2[i].
+    """
+    inter, union = _aligned_intersection_union(boxes1, boxes2)
+    return inter / union.clamp(min=1e-6)
+
+
+def giou_aligned(
+    boxes1: torch.Tensor,
+    boxes2: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Generalized IoU cho các cặp box cùng index.
+    """
+    iou = box_iou_aligned(boxes1, boxes2)
+    if iou.numel() == 0:
+        return iou
+
+    inter, union = _aligned_intersection_union(boxes1, boxes2)
+
+    enclose_lt = torch.min(boxes1[:, :2], boxes2[:, :2])
+    enclose_rb = torch.max(boxes1[:, 2:], boxes2[:, 2:])
+    enclose_wh = (enclose_rb - enclose_lt).clamp(min=0)
+    enclose_area = (enclose_wh[:, 0] * enclose_wh[:, 1]).clamp(min=1e-6)
+
+    return iou - (enclose_area - union) / enclose_area
+
+
+def diou_aligned(
+    boxes1: torch.Tensor,
+    boxes2: torch.Tensor,
+) -> torch.Tensor:
+    """
+    Distance IoU cho các cặp box cùng index.
+    """
+    iou = box_iou_aligned(boxes1, boxes2)
+    if iou.numel() == 0:
+        return iou
+
+    c1x = (boxes1[:, 0] + boxes1[:, 2]) * 0.5
+    c1y = (boxes1[:, 1] + boxes1[:, 3]) * 0.5
+    c2x = (boxes2[:, 0] + boxes2[:, 2]) * 0.5
+    c2y = (boxes2[:, 1] + boxes2[:, 3]) * 0.5
+
+    center_dist_sq = (c1x - c2x).pow(2) + (c1y - c2y).pow(2)
+
+    enclose_lt = torch.min(boxes1[:, :2], boxes2[:, :2])
+    enclose_rb = torch.max(boxes1[:, 2:], boxes2[:, 2:])
+    enclose_wh = (enclose_rb - enclose_lt).clamp(min=0)
+    diag_sq = (enclose_wh[:, 0].pow(2) + enclose_wh[:, 1].pow(2)).clamp(min=1e-6)
+
+    return iou - center_dist_sq / diag_sq
+
+
+def giou_loss_aligned(
+    pred_boxes: torch.Tensor,
+    target_boxes: torch.Tensor,
+    reduction: str = "mean",
+) -> torch.Tensor:
+    giou = giou_aligned(pred_boxes, target_boxes)
+    loss = 1.0 - giou
+    if reduction == "none":
+        return loss
+    if reduction == "sum":
+        return loss.sum()
+    return loss.mean() if loss.numel() > 0 else loss.new_tensor(0.0)
+
+
+def diou_loss_aligned(
+    pred_boxes: torch.Tensor,
+    target_boxes: torch.Tensor,
+    reduction: str = "mean",
+) -> torch.Tensor:
+    diou = diou_aligned(pred_boxes, target_boxes)
+    loss = 1.0 - diou
+    if reduction == "none":
+        return loss
+    if reduction == "sum":
+        return loss.sum()
+    return loss.mean() if loss.numel() > 0 else loss.new_tensor(0.0)
